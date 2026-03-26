@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# sso-login-all — log into all AWS SSO orgs at once
+#
+# Discovers sso-sessions from ~/.aws/config. Checks the token cache
+# and skips sessions that are still valid. Only opens browser tabs
+# for expired sessions.
+#
+# Usage:
+#   sso-login-all                           # all sso-sessions
+#   sso-login-all my-org govcloud           # just these sessions
+#   sso-login-all --list                    # show sessions and status
+
+set -euo pipefail
+
+AWS_CONFIG="${AWS_CONFIG_FILE:-$HOME/.aws/config}"
+SSO_CACHE="$HOME/.aws/sso/cache"
+
+discover_sessions() {
+  python3 -c "
+import configparser, os
+c = configparser.ConfigParser()
+c.read('$AWS_CONFIG')
+for s in c.sections():
+    if s.startswith('sso-session '):
+        print(s[len('sso-session '):])
+"
+}
+
+get_start_url() {
+  python3 -c "
+import configparser, os
+c = configparser.ConfigParser()
+c.read('$AWS_CONFIG')
+print(c.get('sso-session $1', 'sso_start_url', fallback=''))
+"
+}
+
+session_valid() {
+  local session="$1"
+  local start_url
+  start_url=$(get_start_url "$session")
+  [ -z "$start_url" ] && return 1
+
+  python3 -c "
+import json, glob, os
+from datetime import datetime, timezone
+
+start_url = '$start_url'.rstrip('/')
+now = datetime.now(timezone.utc)
+for f in glob.glob(os.path.expanduser('$SSO_CACHE/*.json')):
+    try:
+        with open(f) as fh:
+            d = json.load(fh)
+        url = d.get('startUrl', '').rstrip('/')
+        exp = d.get('expiresAt', '')
+        if not url or not exp or url != start_url:
+            continue
+        exp_dt = datetime.fromisoformat(exp.replace('Z', '+00:00'))
+        if exp_dt > now:
+            exit(0)
+    except Exception:
+        continue
+exit(1)
+"
+}
+
+if [ "${1:-}" = "--list" ]; then
+  for session in $(discover_sessions); do
+    if session_valid "$session"; then
+      echo "✓ $session"
+    else
+      echo "✗ $session (expired)"
+    fi
+  done
+  exit 0
+fi
+
+if [ $# -gt 0 ]; then
+  TARGETS=("$@")
+else
+  mapfile -t TARGETS < <(discover_sessions)
+fi
+
+SKIPPED=0
+LOGGED_IN=0
+
+for session in "${TARGETS[@]}"; do
+  if session_valid "$session"; then
+    echo "✓ $session"
+    SKIPPED=$((SKIPPED + 1))
+    continue
+  fi
+
+  echo "→ $session"
+  aws sso login --sso-session "$session"
+  LOGGED_IN=$((LOGGED_IN + 1))
+done
+
+echo "Done. $LOGGED_IN logged in, $SKIPPED skipped."
